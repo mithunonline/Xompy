@@ -1,0 +1,5 @@
+# hello.xo — The classic first program
+# Run: python cli.py run tests/samples/hello.xo
+
+fn main() -> void:
+    print("Hello, Xompy!")

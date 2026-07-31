@@ -1,0 +1,23 @@
+# types_demo.xo — Demonstrating Xompy's type system
+# This tests: int, float, bool, type inference, constants
+
+const PI: float = 3.14159
+
+fn circle_area(radius: float) -> float:
+    return PI * radius * radius
+
+fn is_even(n: int) -> bool:
+    return n % 2 == 0
+
+fn main() -> void:
+    let r: float = 5.0
+    let area: float = circle_area(r)
+    print(area)
+
+    let x: int = 42
+    let even: bool = is_even(x)
+    print(even)
+
+    # Type inference — no annotation needed
+    let greeting = "Xompy rocks"
+    print(greeting)
