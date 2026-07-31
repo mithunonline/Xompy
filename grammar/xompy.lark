@@ -1,132 +1,117 @@
 // ============================================================
 // XOMPY GRAMMAR — xompy.lark
 // ============================================================
-// This file defines the FORMAL GRAMMAR of our language.
-//
-// TEACHING NOTE:
-//   A grammar is a set of rules that define what "valid code" looks like.
-//   It's like the grammar rules of English — "a sentence must have a subject and verb".
-//   We use a notation called EBNF (Extended Backus-Naur Form).
-//
-//   Each rule looks like:   rule_name : what_it_matches
-//   The parser reads your .xo file and checks it against these rules.
+// Uses lark's PythonIndenter postlex for INDENT/DEDENT handling.
+// Follow the same structure as lark's python.lark grammar.
 // ============================================================
 
-// ── Top-level: a program is zero or more statements ──────────
-program : stmt*
+// ── Entry point ───────────────────────────────────────────────
+start : (_NEWLINE | stmt)*
 
-// ── Statements (things that DO something) ────────────────────
-?stmt : let_stmt
-      | const_stmt
-      | fn_def
-      | return_stmt
-      | if_stmt
-      | for_stmt
-      | while_stmt
-      | expr_stmt
+// ── Statements ────────────────────────────────────────────────
+?stmt : simple_stmt | compound_stmt
 
-// let x: int = 5
-let_stmt   : "let" NAME (":" type)? "=" expr NEWLINE
-// const PI: float = 3.14
-const_stmt : "const" NAME (":" type)? "=" expr NEWLINE
+// Simple (single-line) statements end with _NEWLINE
+simple_stmt : small_stmt _NEWLINE
+?small_stmt  : let_stmt
+             | const_stmt
+             | return_stmt
+             | expr_stmt
 
-// fn add(a: int, b: int) -> int:
-fn_def     : "fn" NAME "(" params? ")" ("->" type)? ":" block
+let_stmt    : "let" NAME (":" type)? "=" expr
+const_stmt  : "const" NAME (":" type)? "=" expr
+return_stmt : "return" expr?
+expr_stmt   : expr
 
-// return expr
-return_stmt : "return" expr NEWLINE
+// Compound (multi-line) statements have a block body
+?compound_stmt : fn_def | if_stmt | for_stmt | while_stmt
 
-// if expr: block (else: block)?
-if_stmt    : "if" expr ":" block ("else" ":" block)?
+fn_def    : "fn" NAME LPAR params? RPAR ("->" type)? ":" suite
+if_stmt   : "if" expr ":" suite ("else" ":" suite)?
+for_stmt  : "for" NAME "in" expr ":" suite
+while_stmt: "while" expr ":" suite
 
-// for i in range(10):
-for_stmt   : "for" NAME "in" expr ":" block
+// suite: body of fn/if/for/while — always an indented block
+// TEACHING NOTE: PythonIndenter always injects _NEWLINE _INDENT ... _DEDENT
+//   for compound statement bodies, so suite is always a multi-line indented block.
+suite : _NEWLINE _INDENT stmt+ _DEDENT
 
-// while condition:
-while_stmt : "while" expr ":" block
-
-// A standalone expression as a statement (e.g. print("hi"))
-expr_stmt  : expr NEWLINE
-
-// ── Block: indented group of statements ──────────────────────
-// TEACHING NOTE: Python uses INDENT/DEDENT tokens to represent
-//   code blocks instead of { } like C. Lark handles this for us
-//   automatically when we use the `python` indentation mode.
-block : NEWLINE INDENT stmt+ DEDENT
-
-// ── Parameters: fn(a: int, b: float) ─────────────────────────
+// ── Parameters ────────────────────────────────────────────────
 params : param ("," param)*
 param  : NAME ":" type
 
 // ── Types ─────────────────────────────────────────────────────
-// TEACHING NOTE: "type" is a recursive rule — Optional[int] wraps another type.
-?type : "int"              -> type_int
-      | "float"            -> type_float
-      | "str"              -> type_str
-      | "bool"             -> type_bool
-      | "void"             -> type_void
-      | "Optional" "[" type "]" -> type_optional
+?type : "int"                        -> type_int
+      | "float"                      -> type_float
+      | "str"                        -> type_str
+      | "bool"                       -> type_bool
+      | "void"                       -> type_void
+      | "Optional" LSQB type RSQB   -> type_optional
 
-// ── Expressions (things that PRODUCE a value) ─────────────────
-// TEACHING NOTE: Expressions are ordered by precedence (like BODMAS in maths).
-//   Lower in this list = evaluated first (higher precedence).
-//   "or" is lowest, "unary" is highest among operators.
-?expr : or_expr
+// ── Expressions (lowest precedence first) ─────────────────────
+?expr    : or_expr
 
-?or_expr  : and_expr ("or" and_expr)*          -> or_op
-?and_expr : not_expr ("and" not_expr)*         -> and_op
-?not_expr : "not" not_expr                     -> not_op
+?or_expr  : and_expr
+          | or_expr  "or"  and_expr  -> or_op
+?and_expr : not_expr
+          | and_expr "and" not_expr  -> and_op
+?not_expr : "not" not_expr           -> not_op
           | compare
 
-?compare  : add_expr (comp_op add_expr)*       -> compare
-?add_expr : mul_expr (add_op mul_expr)*        -> binop
-?mul_expr : unary (mul_op unary)*              -> binop
+?compare  : add_expr
+          | add_expr comp_op add_expr -> compare
 
-?unary    : "-" unary                          -> neg
+?add_expr : mul_expr
+          | add_expr add_op mul_expr  -> binop
+?mul_expr : unary
+          | mul_expr mul_op unary     -> binop
+
+?unary    : "-" unary                 -> neg
           | primary
 
-// ── Primary expressions ───────────────────────────────────────
 ?primary  : call_expr
           | atom
 
-// fn_name(arg1, arg2)
-call_expr : primary "(" args? ")"
+call_expr : primary LPAR arglist? RPAR
+arglist   : expr ("," expr)*
 
-args : expr ("," expr)*
-
-// ── Atoms (the most basic values) ─────────────────────────────
-?atom : INT                 -> int_lit
-      | FLOAT               -> float_lit
-      | STRING              -> str_lit
-      | "true"              -> bool_true
-      | "false"             -> bool_false
-      | "None"              -> none_lit
-      | NAME                -> var
-      | "(" expr ")"
+?atom : INT              -> int_lit
+      | FLOAT            -> float_lit
+      | ESCAPED_STRING   -> str_lit
+      | "true"           -> bool_true
+      | "false"          -> bool_false
+      | "None"           -> none_lit
+      | NAME             -> var
+      | LPAR expr RPAR
 
 // ── Operators ─────────────────────────────────────────────────
-comp_op : "==" | "!=" | "<" | "<=" | ">" | ">="
-add_op  : "+" | "-"
-mul_op  : "*" | "/" | "%"
+!comp_op : "==" | "!=" | "<=" | ">=" | "<" | ">"
+!add_op  : "+" | "-"
+!mul_op  : "*" | "/" | "%"
 
-// ── Terminals (actual characters/patterns in source code) ─────
-// TEACHING NOTE: Terminals are the "leaves" — the actual text patterns.
-//   They use regex syntax. NAME matches variable names like `myVar`, `x`, `score`.
-//   INT matches digits. STRING matches quoted text.
-NAME    : /[a-zA-Z_][a-zA-Z0-9_]*/
-INT     : /[0-9]+/
-FLOAT   : /[0-9]+\.[0-9]*/
-STRING  : /\"[^\"]*\"/
+// ── Terminals ─────────────────────────────────────────────────
+// TEACHING NOTE: PythonIndenter.OPEN_PAREN_types = ['LPAR','LSQB','LBRACE']
+//   The indenter needs these exact terminal names to suppress _NEWLINE injection
+//   inside parentheses/brackets (so multi-line function calls work correctly).
+%import common.CNAME          -> NAME
+%import common.INT
+%import common.FLOAT
+%import common.ESCAPED_STRING
+// TEACHING NOTE: _NEWLINE must capture trailing whitespace of the next line.
+//   PythonIndenter does: token.rsplit('\n', 1)[1] to get the indent string.
+//   So _NEWLINE = '\n    ' tells the indenter the next line has 4 spaces of indent.
+//   common.NEWLINE only matches '\n' — that's why we define our own here.
+_NEWLINE: ( /\r?\n[\t ]*/ )+
 
-// ── Ignore whitespace and comments ────────────────────────────
-COMMENT : /#[^\n]*/
-%ignore COMMENT
-
-// ── Use lark's built-in Python-style indentation handling ─────
-%declare _INDENT _DEDENT
-%import common.NEWLINE
 %import common.WS_INLINE
-%ignore WS_INLINE
+%declare _INDENT _DEDENT
 
-INDENT  : _INDENT
-DEDENT  : _DEDENT
+LPAR  : "("
+RPAR  : ")"
+LSQB  : "["
+RSQB  : "]"
+LBRACE: "{"
+RBRACE: "}"
+
+%ignore WS_INLINE
+%ignore /#[^\n]*/

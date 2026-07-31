@@ -53,14 +53,19 @@ def make_parser() -> Lark:
       - propagate_positions=True → each AST node knows its line/col in source
         This is important for showing good error messages like:
         "Error on line 5, column 10: undefined variable 'x'"
+
+    TEACHING NOTE: IndentedCode plugin
+      Lark has a built-in plugin that handles Python-style INDENT/DEDENT tokens.
+      It scans for changes in indentation and inserts virtual INDENT/DEDENT tokens,
+      just like Python's own tokenizer does. This is how we support indented blocks.
     """
+    from lark.indenter import PythonIndenter
     grammar_text = GRAMMAR_PATH.read_text()
     return Lark(
         grammar_text,
         parser="lalr",
         propagate_positions=True,
-        # python indentation mode handles INDENT/DEDENT tokens like Python does
-        maybe_placeholder=False,
+        postlex=PythonIndenter(),
     )
 
 
@@ -111,14 +116,24 @@ class XompyTransformer(Transformer):
     def binop(self, left, op, right):
         """
         TEACHING NOTE: binop matches: add_expr (add_op mul_expr)*
-          'op' here is itself a tree node (comp_op / add_op / mul_op).
-          We extract the operator string from its first child token.
+          In our updated grammar, comp_op/add_op/mul_op are inline regex
+          terminals, so 'op' arrives as a lark Tree whose first child is a Token.
+          We extract the operator string from that Token.
         """
-        op_str = str(op.children[0])
+        # op is a Tree node (add_op / mul_op) — get its first child token
+        from lark import Tree
+        if isinstance(op, Tree):
+            op_str = str(op.children[0])
+        else:
+            op_str = str(op)
         return BinOp(op_str, left, right)
 
     def compare(self, left, op, right):
-        op_str = str(op.children[0])
+        from lark import Tree
+        if isinstance(op, Tree):
+            op_str = str(op.children[0])
+        else:
+            op_str = str(op)
         return BinOp(op_str, left, right)
 
     def or_op(self, left, right):  return BinOp("or",  left, right)
@@ -127,38 +142,57 @@ class XompyTransformer(Transformer):
     def neg(self, operand):        return UnaryNeg(operand)
 
     # ── Function call ─────────────────────────────────────────
+    @v_args(inline=False)   # we want all args as a list here
+    def arglist(self, items):
+        """arglist : expr ("," expr)*  → returns a Python list of expressions."""
+        return items   # items is already a list from lark
+
     def call_expr(self, callee, *maybe_args):
         """
-        call_expr : primary "(" args? ")"
-        'maybe_args' is either empty or an 'args' Tree node.
+        call_expr : primary LPAR arglist? RPAR
+        With @v_args(inline=True) and named LPAR/RPAR terminals,
+        maybe_args may contain Token('LPAR'), the arglist (a list), and Token('RPAR').
+        We filter out Tokens to find only the args list.
         """
-        args_list = []
-        if maybe_args:
-            # args node contains the actual argument expressions
-            args_list = list(maybe_args[0].children)
+        from lark import Token as LarkToken
+        # Filter out Token objects (LPAR, RPAR) — keep only actual arg lists
+        semantic = [a for a in maybe_args if not isinstance(a, LarkToken)]
+        if semantic:
+            args_list = semantic[0]
+            if not isinstance(args_list, list):
+                args_list = [args_list]
+        else:
+            args_list = []
         return CallExpr(callee, args_list)
+
+    # suite: body of fn/if/for/while — returns a LIST of statement nodes
+    def suite(self, *items):
+        return [item for item in items if isinstance(item, Node)]
+
+    # simple_stmt wraps a small_stmt — just pass the child through
+    def simple_stmt(self, stmt):
+        return stmt
 
     # ── Statements ────────────────────────────────────────────
     def let_stmt(self, name_tok, *rest):
         """
-        let_stmt: "let" NAME (":" type)? "=" expr NEWLINE
-        'rest' can be: [type, expr, NEWLINE] or [expr, NEWLINE]
-        We detect if a type annotation was given by checking types.
+        let_stmt: "let" NAME (":" type)? "=" expr _NEWLINE
+        The grammar uses _NEWLINE (underscore prefix = automatically discarded
+        by lark), so 'rest' only contains actual semantic items:
+          [type, expr] if type annotation given, or [expr] if not.
         """
         name = str(name_tok)
-        # Filter out NEWLINE tokens
-        parts = [r for r in rest if not isinstance(r, Token) or r.type != "NEWLINE"]
+        # rest items are only Node objects (NEWLINE already stripped by grammar)
+        parts = [r for r in rest if isinstance(r, Node)]
         if len(parts) == 2:
-            # type annotation + value
             type_annotation, value = parts
         else:
-            # no type annotation, just value
             type_annotation, value = None, parts[0]
         return LetStmt(name, type_annotation, value)
 
     def const_stmt(self, name_tok, *rest):
         name = str(name_tok)
-        parts = [r for r in rest if not isinstance(r, Token) or r.type != "NEWLINE"]
+        parts = [r for r in rest if isinstance(r, Node)]
         if len(parts) == 2:
             type_annotation, value = parts
         else:
@@ -166,54 +200,55 @@ class XompyTransformer(Transformer):
         return ConstStmt(name, type_annotation, value)
 
     def return_stmt(self, *rest):
-        parts = [r for r in rest if not isinstance(r, Token) or r.type != "NEWLINE"]
+        # rest is either [expr] or empty
+        parts = [r for r in rest if isinstance(r, Node)]
         value = parts[0] if parts else None
         return ReturnStmt(value)
 
     def expr_stmt(self, expr, *_):
         return ExprStmt(expr)
 
-    def if_stmt(self, condition, then_block, *maybe_else):
-        then_body = _block_stmts(then_block)
-        else_body = _block_stmts(maybe_else[0]) if maybe_else else None
+    def if_stmt(self, condition, then_suite, *maybe_else):
+        then_body = then_suite if isinstance(then_suite, list) else [then_suite]
+        else_body = (maybe_else[0] if isinstance(maybe_else[0], list) else [maybe_else[0]]) if maybe_else else None
         return IfStmt(condition, then_body, else_body)
 
-    def for_stmt(self, var_tok, iter_expr, body_block):
-        return ForStmt(str(var_tok), iter_expr, _block_stmts(body_block))
+    def for_stmt(self, var_tok, iter_expr, body_suite):
+        body = body_suite if isinstance(body_suite, list) else [body_suite]
+        return ForStmt(str(var_tok), iter_expr, body)
 
-    def while_stmt(self, condition, body_block):
-        return WhileStmt(condition, _block_stmts(body_block))
+    def while_stmt(self, condition, body_suite):
+        body = body_suite if isinstance(body_suite, list) else [body_suite]
+        return WhileStmt(condition, body)
 
     def fn_def(self, name_tok, *rest):
         """
-        fn_def: "fn" NAME "(" params? ")" ("->" type)? ":" block
-        We parse out params, optional return type, and body block.
+        fn_def: "fn" NAME "(" params? ")" ("->" type)? ":" suite
+        rest can contain: params (Tree), return_type (Node), suite (list), in any order.
         """
         name = str(name_tok)
-        # Identify the block (last Tree with data=="block") and collect the rest
-        block_node = None
+        from lark import Tree as LarkTree
+        body        = []
         return_type = None
-        params = []
+        params      = []
 
         for item in rest:
-            from lark import Tree
-            if isinstance(item, Tree):
-                if item.data == "block":
-                    block_node = item
-                elif item.data == "params":
+            if isinstance(item, list):           # suite returns a list
+                body = item
+            elif isinstance(item, LarkTree):
+                if item.data == "params":
                     params = _extract_params(item)
                 else:
-                    # it's a type node (return type)
-                    return_type = item
+                    return_type = item           # e.g. TypeInt() etc.
             elif isinstance(item, Node):
                 return_type = item
 
-        body = _block_stmts(block_node) if block_node else []
         return FnDef(name, params, return_type, body)
 
     # ── Program root ──────────────────────────────────────────
-    def program(self, *stmts):
-        # Filter out any stray NEWLINE tokens at top level
+    # The grammar uses '?start' so lark calls this 'start'
+    def start(self, *stmts):
+        # Filter to only real AST Node objects (discard any stray tokens)
         real_stmts = [s for s in stmts if isinstance(s, Node)]
         return Program(real_stmts)
 
